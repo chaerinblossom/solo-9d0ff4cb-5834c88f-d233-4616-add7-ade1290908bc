@@ -36,7 +36,53 @@ JOBLOG_DATA_DIR=./data uvicorn joblog.main:app --port 8000
 | `GET`  | `/backups/{id}/download` | Download the verified `.db` file |
 | `POST` | `/backups/{id}/restore` | Restore into an independent target (`target_name`, `overwrite`) |
 | `GET`  | `/restores/{target_name}/logs` | Read logs from a restored target (read-only) |
+| `GET`  | `/coverage-policy` | Protected position, pending amount and auto-backup status |
+| `PUT`  | `/coverage-policy` | Set the positive-integer threshold and enable automatic backups |
+| `DELETE` | `/coverage-policy` | Disable automatic backups (protection progress is retained) |
 | `GET`  | `/health` | Liveness/readiness |
+
+## Automatic backup coverage policy
+
+Duty engineers can let the service keep recoverable versions without starting
+backups by hand.
+
+1. `PUT /coverage-policy` with `{"threshold": 100}` — a positive integer.
+2. Whenever at least `threshold` **committed but not yet verifiably backed-up**
+   log rows exist, one backup runs on a background worker thread.
+3. `GET /coverage-policy` reports the protected position
+   (`protected_max_id`, `protected_row_count` — the highest point covered by a
+   re-verifiable published backup), the current source tip, the
+   `pending_count` (`current_max_id - protected_max_id`), whether an automatic
+   backup is running, the last automatic backup id/timestamp and the last
+   error.
+4. `DELETE /coverage-policy` stops automatic triggering; the configured
+   progress is kept and manual backups still advance it.
+
+Guarantees:
+
+* **Append requests never wait.** `POST /logs` only commits and wakes the
+  worker; the backup happens afterwards in the background.
+* **Single automatic backup at a time.** All triggers are funnelled onto one
+  worker guarded by an in-process flag, so a burst of concurrent appends starts
+  at most one automatic backup. Logs committed while that backup runs are
+  measured again when it finishes; if they still reach the threshold, the next
+  backup starts immediately (back-to-back until the backlog is cleared).
+* **Only real snapshots advance protection.** The protected position is the
+  highest `snapshot_max_id` among published backups whose files are
+  re-verified from disk (manifest, SHA-256, SQLite integrity). A corrupt or
+  incomplete publication is demoted to `failed` and contributes nothing, so it
+  can never masquerade as protection. Successful **manual** backups count as
+  coverage too.
+* **Failures and restarts do not erase the pending amount.** The threshold and
+  protection progress are stored in the source database (`backup_policy`
+  table). A failed automatic backup leaves the protected position untouched
+  (the error is visible on `GET /coverage-policy` and a periodic worker sweep
+  retries even without a new append, as does the next append/trigger); on
+  startup the service recomputes protection from verifiable backups and
+  resumes automatically if the threshold is already met.
+* **Strict threshold semantics.** A backup is owed once
+  `pending_count >= threshold`; fewer unprotected rows simply wait for the
+  next threshold crossing, a threshold reconfiguration, or a restart.
 
 ### Typical flow (`/docs` order)
 
@@ -93,6 +139,15 @@ The suite covers concurrent appends during a backup, frozen-snapshot
 behaviour, immutable published backups, independent restore, corrupt-backup
 restore with the target preserved, interrupted backups after restart,
 `ready`-row demotion, backup failure, restart persistence and `/docs`.
+
+`tests/test_coverage_policy.py` additionally covers the coverage policy:
+threshold validation, threshold-triggered background backups with non-blocking
+appends, single-flight automatic backups under concurrent triggers,
+back-to-back backups for logs added while a backup runs, manual backups
+advancing protection, failed backups retaining the pending amount and
+retrying, the pending amount surviving a full process restart with automatic
+resume, corrupt published backups being denied protection progress, disabling
+the policy, and coexistence with verify/restore/manual backup.
 
 ## Notes / limits
 

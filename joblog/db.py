@@ -41,6 +41,21 @@ CREATE TABLE IF NOT EXISTS backups (
     created_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     completed_at   TEXT
 );
+
+-- Coverage policy state.  A single id=1 row holds the durable configuration and
+-- the protection progress.  The row is created eagerly so every column is
+-- always present; NULL threshold means the policy is disabled.
+CREATE TABLE IF NOT EXISTS backup_policy (
+    id                 INTEGER PRIMARY KEY CHECK (id = 1),
+    threshold          INTEGER CHECK (threshold IS NULL OR threshold > 0),
+    protected_max_id   INTEGER NOT NULL DEFAULT 0,
+    protected_row_count INTEGER NOT NULL DEFAULT 0,
+    last_auto_backup_id TEXT,
+    last_auto_at       TEXT,
+    last_error         TEXT,
+    updated_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+INSERT INTO backup_policy (id) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM backup_policy);
 """
 
 

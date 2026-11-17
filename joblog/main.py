@@ -21,8 +21,10 @@ from .backup import (
     TargetExistsError,
 )
 from .db import Database
+from .policy import CoveragePolicy
 
 DEFAULT_DATA_DIR = Path(os.environ.get("JOBLOG_DATA_DIR", "/data"))
+MAX_THRESHOLD = 1_000_000_000
 
 
 # --------------------------------------------------------------------- models
@@ -101,6 +103,32 @@ class Health(BaseModel):
     restores_dir: str
 
 
+class CoveragePolicyView(BaseModel):
+    enabled: bool
+    threshold: int | None
+    current_max_id: int
+    current_row_count: int
+    protected_max_id: int
+    protected_row_count: int
+    pending_count: int
+    auto_backup_running: bool
+    last_auto_backup_id: str | None
+    last_auto_at: str | None
+    last_error: str | None
+
+
+class CoveragePolicyUpdate(BaseModel):
+    threshold: int = Field(
+        ge=1,
+        le=MAX_THRESHOLD,
+        description=(
+            "Positive integer. An automatic background backup starts once at "
+            "least this many committed log rows are not yet covered by a "
+            "verifiable backup."
+        ),
+    )
+
+
 def create_app(
     *,
     data_dir: Path | None = None,
@@ -131,6 +159,7 @@ def create_app(
 
     database = Database(db_file)
     manager = BackupManager(database, backups)
+    policy = CoveragePolicy(database, manager)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -138,7 +167,16 @@ def create_app(
         manager.ensure_dirs()
         restores.mkdir(parents=True, exist_ok=True)
         manager.recover_incomplete()
-        yield
+        # Restart must not erase pending work: recompute protection from the
+        # backups that are actually verifiable, then resume automatic backups
+        # if the configured threshold is already met.
+        policy.refresh_protection()
+        policy.start()
+        try:
+            policy.request_backup()
+            yield
+        finally:
+            policy.stop()
 
     app = FastAPI(
         title="Job Log Service",
@@ -147,12 +185,14 @@ def create_app(
             "Append-only job logs with consistent, immutable backups and verified restore.\n\n"
             "Backups are published only after the snapshot and its SHA-256 manifest have "
             "been verified. Restores target an independent database file and leave the "
-            "source database writable."
+            "source database writable. The coverage policy triggers automatic background "
+            "backups once the number of unprotected committed logs reaches a threshold."
         ),
         lifespan=lifespan,
     )
     app.state.database = database
     app.state.manager = manager
+    app.state.policy = policy
     app.state.restore_dir = restores
     app.state.paths = {
         "database": db_file,
@@ -186,6 +226,8 @@ def create_app(
                 "SELECT id, job_id, message, created_at FROM job_logs WHERE id = ?",
                 (cur.lastrowid,),
             ).fetchone()
+        # Only wake the background worker; the request never waits for a backup.
+        policy.request_backup()
         return LogEntry(**dict(row))
 
     @app.get(
@@ -227,6 +269,11 @@ def create_app(
             raise HTTPException(
                 status_code=500, detail=f"backup failed: {exc}"
             ) from exc
+        # A manually published, verified backup counts as coverage too.
+        try:
+            policy.note_manual_publication()
+        except (BackupError, sqlite3.Error, OSError):
+            pass
         return BackupView(**manager.get(result.id))
 
     @app.get(
@@ -364,6 +411,46 @@ def create_app(
             ],
             row_count=int(total),
         )
+
+    @app.get(
+        "/coverage-policy",
+        response_model=CoveragePolicyView,
+        tags=["coverage-policy"],
+        summary="Inspect the backup coverage policy and protection progress",
+        description=(
+            "Returns the configured threshold, the highest log id/row count "
+            "covered by a re-verifiable published backup (protected position), "
+            "and the number of committed log rows still waiting for protection."
+        ),
+    )
+    def get_coverage_policy() -> CoveragePolicyView:
+        return CoveragePolicyView(**policy.public_view())
+
+    @app.put(
+        "/coverage-policy",
+        response_model=CoveragePolicyView,
+        tags=["coverage-policy"],
+        summary="Set the positive-integer backup threshold and enable auto backup",
+        description=(
+            "After this call, whenever at least `threshold` committed log rows "
+            "are not covered by a verifiable backup, one automatic backup runs "
+            "in the background. Append requests return immediately; concurrent "
+            "triggers start at most one automatic backup."
+        ),
+    )
+    def put_coverage_policy(update: CoveragePolicyUpdate) -> CoveragePolicyView:
+        policy.set_threshold(update.threshold)
+        return CoveragePolicyView(**policy.public_view())
+
+    @app.delete(
+        "/coverage-policy",
+        response_model=CoveragePolicyView,
+        tags=["coverage-policy"],
+        summary="Disable automatic backups (protection progress is retained)",
+    )
+    def delete_coverage_policy() -> CoveragePolicyView:
+        policy.disable()
+        return CoveragePolicyView(**policy.public_view())
 
     @app.get("/", include_in_schema=False)
     def root() -> dict[str, str]:
